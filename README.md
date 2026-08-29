@@ -4,6 +4,52 @@ Small, dependency-free controller for Baseus Bass EP10 Pro on Linux/BlueZ.
 It opens an RFCOMM socket directly from Python; it never creates or uses
 `/dev/rfcomm0` and needs no `sudo`.
 
+## Omarchy plugin
+
+The optional Omarchy plugin adds a subdued right-side panel glyph with the
+minimum known left/right battery level. Click the glyph to open a popup with
+noise-control actions for Normal, ANC, and Transparency.
+
+Prerequisites:
+
+- Omarchy with Quickshell and its native plugin commands;
+- BlueZ and the `busctl` command available;
+- the EP10 Pro paired and known to BlueZ; and
+- `python3` available.
+
+From a checkout, preview the non-mutating installation first, then install:
+
+```bash
+git clone https://github.com/rsendres/omarchy-ep10-control.git
+cd omarchy-ep10-control
+./scripts/install --dry-run
+./scripts/install
+```
+
+The installer copies and validates the owned plugin payload, reloads native
+plugin discovery, and enables `dev.ricardo.ep10-control` without overriding
+the manifest's right-side default. Verify discovery and enabled state with:
+
+```bash
+omarchy plugin list --json
+omarchy plugin list --json | jq '.[] | select(.id == "dev.ricardo.ep10-control")'
+```
+
+When enabled, the plugin appears in the right section of the Omarchy panel;
+click its glyph to open the noise-control popup. Re-running `./scripts/install`
+with an unchanged payload is a no-op. An update replaces only the owned
+payload and preserves the plugin's enabled/disabled state and existing bar
+placement. Remove it with:
+
+```bash
+./scripts/uninstall
+```
+
+If installation refuses a duplicate ID, unsafe destination, symlink, extra
+file, or modified owned payload, do not delete arbitrary plugin directories.
+Keep the canonical checkout and follow the ownership, validation, recovery,
+and quarantine guidance in [`docs/PLUGIN.md`](docs/PLUGIN.md).
+
 ## Usage
 
 ```bash
