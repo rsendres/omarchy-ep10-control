@@ -1,0 +1,24 @@
+{
+  "schemaVersion": 1,
+  "id": "dev.ricardo.ep10-control",
+  "name": "EP10 Control",
+  "version": "1.0.0",
+  "author": "Ricardo",
+  "description": "EP10 Pro battery and noise-control indicator",
+  "kinds": [
+    "service",
+    "bar-widget"
+  ],
+  "keepLoaded": true,
+  "entryPoints": {
+    "service": "quickshell/plugin/Service.qml",
+    "barWidget": "quickshell/plugin/BarWidget.qml"
+  },
+  "barWidget": {
+    "displayName": "EP10 Control",
+    "description": "EP10 Pro battery and noise-control indicator",
+    "category": "Bluetooth",
+    "defaultSection": "right",
+    "allowMultiple": false
+  }
+}

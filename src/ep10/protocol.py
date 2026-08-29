@@ -70,8 +70,11 @@ def parse_packet(raw: bytes) -> Packet:
     if len(raw) >= 3 and raw[:2] == b"\xaa\x30":
         return Packet(raw, "unknown", {})
     if len(raw) >= 4 and raw[:2] == b"\xaa\x33":
-        # aa 33 01 68 was observed while ANC was active.  Other combinations
-        # remain unknown until confirmed on the device.
-        noise_control = "ANC" if raw[2:] == b"\x01\x68" else "Unknown"
-        return Packet(raw, "noise_control", {"noise_control": noise_control})
+        # These two state frames are confirmed.  Other combinations, including
+        # aa 33 00 ff (the possible normal/off response), remain unknown.
+        if raw[2:] == b"\x01\x68":
+            return Packet(raw, "noise_control", {"noise_control": "ANC"})
+        if raw[2:] == b"\x02\xff":
+            return Packet(raw, "noise_control", {"noise_control": "Transparency"})
+        return Packet(raw, "unknown", {})
     return Packet(raw, "unknown", {})

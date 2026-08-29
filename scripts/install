@@ -1,0 +1,397 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+plugin_id="dev.ricardo.ep10-control"
+script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
+repo_root=$(cd -- "$script_dir/.." && pwd -P)
+destination="${HOME:-}/.config/omarchy/plugins/$plugin_id"
+plugins_dir="${HOME:-}/.config/omarchy/plugins"
+dry_run=0
+existing=0
+stage=""
+backup=""
+lock_fd=""
+
+payload_files=(
+    "manifest.json"
+    "ep10ctl"
+    "quickshell/DeviceBackend.qml"
+    "quickshell/plugin/Service.qml"
+    "quickshell/plugin/BarWidget.qml"
+    "quickshell/ui/Ep10Popup.qml"
+    "src/ep10/__init__.py"
+    "src/ep10/bluetooth.py"
+    "src/ep10/cli.py"
+    "src/ep10/device.py"
+    "src/ep10/protocol.py"
+    "src/ep10/session.py"
+)
+payload_dirs=("quickshell" "quickshell/plugin" "quickshell/ui" "src" "src/ep10")
+owned_files=("${payload_files[@]}" ".ep10ctl-owned" ".ep10ctl.sha256")
+owned_dirs=("${payload_dirs[@]}")
+
+usage() {
+    printf 'Usage: %s [--dry-run]\n' "$(basename -- "$0")"
+}
+
+fail() {
+    printf 'install: %s\n' "$1" >&2
+    exit 1
+}
+
+expected_entry() {
+    local entry="$1" item
+    for item in "${owned_files[@]}" "${owned_dirs[@]}"; do
+        [[ "$entry" == "$item" ]] && return 0
+    done
+    return 1
+}
+
+require_regular_source() {
+    local rel="$1" path="$repo_root/$rel"
+    [[ -f "$path" && ! -L "$path" ]] \
+        || fail "payload source is missing, symlinked, or not a regular file: $rel"
+}
+
+validate_source_payload() {
+    local rel dir
+    for dir in "${payload_dirs[@]}"; do
+        [[ -d "$repo_root/$dir" && ! -L "$repo_root/$dir" ]] \
+            || fail "payload directory is missing or symlinked: $dir"
+    done
+    for rel in "${payload_files[@]}"; do
+        require_regular_source "$rel"
+    done
+}
+
+write_checksum() {
+    local root="$1" rel digest mode
+    for rel in "${payload_files[@]}"; do
+        digest=$(sha256sum -- "$root/$rel" | cut -d ' ' -f 1)
+        mode=644
+        [[ "$rel" == "ep10ctl" ]] && mode=755
+        printf '%s %s %s\n' "$mode" "$digest" "$rel"
+    done
+}
+
+validate_tree() {
+    local root="$1" entry rel dir mode entries bad
+    [[ -d "$root" && ! -L "$root" ]] || return 1
+    [[ "$(stat -c '%a' -- "$root")" == "755" ]] || return 1
+
+    entries=$(mktemp) || return 1
+    if ! find -P "$root" -mindepth 1 -printf '%P\0' >"$entries"; then
+        rm -f -- "$entries"
+        return 1
+    fi
+    bad=0
+    while IFS= read -r -d '' entry; do
+        if ! expected_entry "$entry"; then
+            bad=1
+            break
+        fi
+    done <"$entries"
+    rm -f -- "$entries"
+    ((bad == 0)) || return 1
+
+    for dir in "${owned_dirs[@]}"; do
+        [[ -d "$root/$dir" && ! -L "$root/$dir" ]] || return 1
+        [[ "$(stat -c '%a' -- "$root/$dir")" == "755" ]] || return 1
+    done
+    for rel in "${payload_files[@]}" ".ep10ctl-owned" ".ep10ctl.sha256"; do
+        [[ -f "$root/$rel" && ! -L "$root/$rel" ]] || return 1
+        mode=$(stat -c '%a' -- "$root/$rel")
+        if [[ "$rel" == "ep10ctl" ]]; then
+            [[ "$mode" == "755" ]] || return 1
+        else
+            [[ "$mode" == "644" ]] || return 1
+        fi
+    done
+    [[ "$(<"$root/.ep10ctl-owned")" == "dev.ricardo.ep10-control owned payload v1" ]] || return 1
+    write_checksum "$root" | cmp -s - "$root/.ep10ctl.sha256" || return 1
+}
+
+remove_owned_tree() {
+    local root="$1" rel dir i
+    validate_tree "$root" || return 1
+    for rel in "${payload_files[@]}" ".ep10ctl-owned" ".ep10ctl.sha256"; do
+        rm -- "$root/$rel"
+    done
+    for ((i = ${#owned_dirs[@]} - 1; i >= 0; i--)); do
+        dir="${owned_dirs[$i]}"
+        rmdir -- "$root/$dir"
+    done
+    rmdir -- "$root"
+}
+
+remove_new_payload() {
+    local path="$1"
+    if [[ -n "$path" && -d "$path" && ! -L "$path" ]]; then
+        if ! remove_owned_tree "$path"; then
+            printf 'install: preserved unsafe rollback tree: %s\n' "$path" >&2
+        fi
+    fi
+}
+
+validate_fixed_parents() {
+    local path
+    for path in "$HOME/.config" "$HOME/.config/omarchy" "$plugins_dir"; do
+        [[ ! -L "$path" ]] || fail "fixed destination parent is a symlink: $path"
+    done
+}
+
+scan_user_manifests() {
+    local candidates candidate manifest id
+    [[ -d "$plugins_dir" ]] || return 0
+    [[ ! -L "$plugins_dir" ]] || fail "plugin directory is a symlink: $plugins_dir"
+    candidates=$(mktemp) || fail 'could not allocate user plugin scan buffer'
+    if ! find -P "$plugins_dir" -mindepth 1 -maxdepth 1 -print0 >"$candidates"; then
+        rm -f -- "$candidates"
+        fail 'user plugin entry scan failed'
+    fi
+    while IFS= read -r -d '' candidate; do
+        [[ -d "$candidate" ]] || continue
+        manifest="$candidate/manifest.json"
+        [[ -e "$manifest" || -L "$manifest" ]] || continue
+        [[ -f "$manifest" && ! -L "$manifest" ]] \
+            || { rm -f -- "$candidates"; fail "unsafe user manifest: $manifest"; }
+        if ! id=$(jq -r 'if type == "object" then (.id // "") else "" end' "$manifest" 2>/dev/null); then
+            rm -f -- "$candidates"
+            fail "could not parse user manifest: $manifest"
+        fi
+        [[ "$id" == "$plugin_id" ]] || continue
+        if ((existing)) && [[ ! -L "$candidate" && "$candidate" == "$destination" ]]; then
+            continue
+        fi
+        rm -f -- "$candidates"
+        fail "plugin id '$plugin_id' is already used by another user manifest/source: $candidate"
+    done <"$candidates"
+    rm -f -- "$candidates"
+}
+
+catalog_check() {
+    local catalog source_dir resolved_source
+    catalog=$(omarchy-plugin-catalog) || fail 'could not inspect the plugin catalog'
+    jq -e 'type == "array"' <<<"$catalog" >/dev/null \
+        || fail 'native plugin catalog returned invalid JSON'
+    while IFS= read -r source_dir; do
+        [[ -n "$source_dir" ]] || fail "catalog entry for '$plugin_id' has no source"
+        resolved_source=$(readlink -f -- "$source_dir" 2>/dev/null || true)
+        if ! ((existing)) || [[ "$resolved_source" != "$destination" ]]; then
+            fail "plugin id '$plugin_id' is already used by another manifest/source: $source_dir"
+        fi
+    done < <(jq -r --arg id "$plugin_id" '.[] | select(.id == $id) | (.sourceDir // "")' <<<"$catalog")
+    printf 'Catalog and user-manifest checks passed for %s.\n' "$plugin_id"
+}
+
+discover_record() {
+    local list_json
+    list_json=$(omarchy plugin list --json 2>/dev/null) || return 1
+    jq -c --arg id "$plugin_id" 'first(.[] | select(.id == $id)) // empty' <<<"$list_json"
+}
+
+poll_discovery() {
+    local attempt list_json record
+    for ((attempt = 1; attempt <= 40; attempt++)); do
+        if list_json=$(omarchy plugin list --json 2>/dev/null) \
+            && record=$(jq -c --arg id "$plugin_id" 'first(.[] | select(.id == $id)) // empty' <<<"$list_json") \
+            && [[ -n "$record" ]]; then
+            printf '%s\n' "$record"
+            return 0
+        fi
+        sleep 0.05
+    done
+    return 1
+}
+
+poll_restored() {
+    local expected_present="$1" expected_enabled="$2" attempt list_json
+    for ((attempt = 1; attempt <= 40; attempt++)); do
+        if list_json=$(omarchy plugin list --json 2>/dev/null); then
+            if ((expected_present)); then
+                if jq -e --arg id "$plugin_id" --arg state "$expected_enabled" '
+                    any(.[]; .id == $id and (.enabled | type) == "boolean"
+                        and (.enabled == ($state == "true")))
+                ' <<<"$list_json" >/dev/null; then
+                    return 0
+                fi
+            elif jq -e --arg id "$plugin_id" 'all(.[]; .id != $id)' <<<"$list_json" >/dev/null; then
+                return 0
+            fi
+        fi
+        sleep 0.05
+    done
+    return 1
+}
+
+rollback_publish() {
+    local failed="$plugins_dir/.${plugin_id}.failed.$$"
+    [[ ! -e "$failed" && ! -L "$failed" ]] || return 1
+    if [[ -e "$destination" || -L "$destination" ]]; then
+        mv -- "$destination" "$failed" || return 1
+    fi
+    if [[ -n "$backup" ]]; then
+        mv -- "$backup" "$destination" || return 1
+        backup=""
+    fi
+    remove_new_payload "$failed"
+}
+
+rollback_after_failure() {
+    local reason="$1" expected_present="$existing" expected_enabled="false"
+    ((existing && was_enabled)) && expected_enabled="true"
+    printf 'install: %s; attempting filesystem rollback.\n' "$reason" >&2
+    if ! rollback_publish; then
+        printf 'install: filesystem rollback was incomplete.\n' >&2
+    fi
+    if ! omarchy-shell shell rescanPlugins >/dev/null; then
+        printf 'install: compensating native rescan failed.\n' >&2
+    fi
+    if ! poll_restored "$expected_present" "$expected_enabled"; then
+        printf 'install: could not verify expected restored plugin state.\n' >&2
+    fi
+    fail "$reason (native configuration rollback is not claimed)"
+}
+
+cleanup_on_exit() {
+    if [[ -n "$stage" && -d "$stage" && ! -L "$stage" ]]; then
+        remove_new_payload "$stage"
+    fi
+    if [[ -n "$backup" ]]; then
+        printf 'install: preserved prior payload for manual recovery: %s\n' "$backup" >&2
+    fi
+}
+trap cleanup_on_exit EXIT
+
+if (($# > 1)) || { (($# == 1)) && [[ "$1" != "--dry-run" ]]; }; then
+    usage >&2
+    exit 2
+fi
+if (($# == 1)); then
+    dry_run=1
+fi
+if [[ -z ${HOME:-} || ${HOME:0:1} != / ]]; then
+    fail 'HOME must be a nonempty absolute path'
+fi
+if [[ ! -d "$repo_root" || ! -f "$repo_root/manifest.json" ]]; then
+    fail "invalid repository root: $repo_root"
+fi
+validate_fixed_parents
+for command_name in omarchy omarchy-plugin-catalog omarchy-shell jq flock mktemp sha256sum stat find cmp; do
+    command -v "$command_name" >/dev/null 2>&1 || fail "$command_name command is required"
+done
+validate_source_payload
+printf 'Validating plugin source: %s\n' "$repo_root"
+omarchy plugin validate "$repo_root" || fail 'source manifest validation failed'
+
+if ((dry_run)); then
+    if [[ -L "$destination" ]]; then
+        fail "refusing symlink destination: $destination"
+    elif [[ -e "$destination" ]]; then
+        existing=1
+        validate_tree "$destination" || fail "existing destination is not an exact owned payload: $destination"
+    fi
+    scan_user_manifests
+    catalog_check
+    if ((existing)) && write_checksum "$repo_root" | cmp -s - "$destination/.ep10ctl.sha256"; then
+        printf 'Dry run: payload is unchanged; actual run would be a no-op.\n'
+        exit 0
+    fi
+    printf 'Dry run: no paths will be created or changed.\n'
+    printf 'Dry run: would copy the fixed payload allowlist with modes 0644 (ep10ctl 0755).\n'
+    printf 'Dry run: would validate a real staged copy with omarchy plugin validate.\n'
+    printf 'Dry run: would atomically publish under %s.\n' "$destination"
+    printf 'Dry run: would rescan, poll exact ID up to 40x at 0.05 seconds, and enable only a fresh disabled install.\n'
+    exit 0
+fi
+
+# The directory itself is the lock object; no permanent lock file is created.
+mkdir -p -- "$plugins_dir"
+[[ ! -L "$plugins_dir" && -d "$plugins_dir" ]] || fail "plugin directory is unsafe: $plugins_dir"
+exec {lock_fd}<"$plugins_dir"
+flock -x "$lock_fd"
+
+# All final existence, no-op, and upgrade-state decisions happen under lock.
+if [[ -L "$destination" ]]; then
+    fail "refusing symlink destination: $destination"
+elif [[ -e "$destination" ]]; then
+    existing=1
+    validate_tree "$destination" || fail "existing destination is not an exact owned payload: $destination"
+fi
+scan_user_manifests
+catalog_check
+if ((existing)) && write_checksum "$repo_root" | cmp -s - "$destination/.ep10ctl.sha256"; then
+    printf 'Payload is unchanged; no-op (no rescan, enable, disable, or config change).\n'
+    exit 0
+fi
+
+was_enabled=0
+if ((existing)); then
+    record=$(discover_record || true)
+    [[ -n "$record" ]] || fail "existing payload is not discoverable by native plugin list"
+    jq -e '(.enabled | type) == "boolean"' <<<"$record" >/dev/null \
+        || fail 'native plugin list returned no boolean enabled state for existing payload'
+    jq -e '.enabled == true' <<<"$record" >/dev/null && was_enabled=1
+fi
+
+stage=$(mktemp -d "$plugins_dir/.${plugin_id}.stage.XXXXXX")
+chmod 755 "$stage"
+for dir in "${payload_dirs[@]}"; do
+    mkdir -- "$stage/$dir"
+    chmod 755 "$stage/$dir"
+done
+for rel in "${payload_files[@]}"; do
+    require_regular_source "$rel"
+    cp -- "$repo_root/$rel" "$stage/$rel"
+    if [[ "$rel" == "ep10ctl" ]]; then
+        chmod 755 "$stage/$rel"
+    else
+        chmod 644 "$stage/$rel"
+    fi
+done
+printf 'dev.ricardo.ep10-control owned payload v1\n' >"$stage/.ep10ctl-owned"
+chmod 644 "$stage/.ep10ctl-owned"
+write_checksum "$stage" >"$stage/.ep10ctl.sha256"
+chmod 644 "$stage/.ep10ctl.sha256"
+validate_tree "$stage" || fail 'staged payload contents or modes are invalid'
+omarchy plugin validate "$stage" || fail 'staged payload manifest validation failed'
+
+if ((existing)); then
+    backup="$plugins_dir/.${plugin_id}.previous.$$"
+    [[ ! -e "$backup" && ! -L "$backup" ]] || fail "backup path already exists: $backup"
+    mv -- "$destination" "$backup"
+fi
+if ! mv -- "$stage" "$destination"; then
+    if [[ -n "$backup" && ! -e "$destination" && ! -L "$destination" ]]; then
+        mv -- "$backup" "$destination" || printf 'install: could not restore prior payload after publish failure\n' >&2
+        [[ -e "$destination" ]] && backup=""
+    fi
+    fail 'could not publish staged payload'
+fi
+stage=""
+
+if ! omarchy-shell shell rescanPlugins >/dev/null; then
+    rollback_after_failure 'native plugin rescan failed'
+fi
+record=$(poll_discovery) || rollback_after_failure "plugin id '$plugin_id' was not discovered after rescan"
+
+if ((existing)); then
+    expected_enabled="false"
+    ((was_enabled)) && expected_enabled="true"
+    if ! jq -e --arg state "$expected_enabled" '(.enabled | type) == "boolean" and (.enabled == ($state == "true"))' <<<"$record" >/dev/null; then
+        rollback_after_failure 'upgrade changed the enabled state unexpectedly'
+    fi
+    printf '%s enabled state and bar placement preserved without enable, disable, or reposition.\n' "$plugin_id"
+elif jq -e '.enabled == true' <<<"$record" >/dev/null; then
+    printf '%s is already enabled; no enable or reposition action taken.\n' "$plugin_id"
+else
+    if ! omarchy plugin enable "$plugin_id"; then
+        rollback_after_failure 'native enable failed'
+    fi
+    printf 'Enabled %s without placement; manifest defaultSection selects the bar section.\n' "$plugin_id"
+fi
+
+if [[ -n "$backup" ]]; then
+    remove_owned_tree "$backup" || fail "could not remove validated prior payload: $backup"
+    backup=""
+fi

@@ -1,0 +1,197 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+plugin_id="dev.ricardo.ep10-control"
+script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
+repo_root=$(cd -- "$script_dir/.." && pwd -P)
+destination="${HOME:-}/.config/omarchy/plugins/$plugin_id"
+plugins_dir="${HOME:-}/.config/omarchy/plugins"
+dry_run=0
+lock_fd=""
+
+payload_files=(
+    "manifest.json"
+    "ep10ctl"
+    "quickshell/DeviceBackend.qml"
+    "quickshell/plugin/Service.qml"
+    "quickshell/plugin/BarWidget.qml"
+    "quickshell/ui/Ep10Popup.qml"
+    "src/ep10/__init__.py"
+    "src/ep10/bluetooth.py"
+    "src/ep10/cli.py"
+    "src/ep10/device.py"
+    "src/ep10/protocol.py"
+    "src/ep10/session.py"
+)
+payload_dirs=("quickshell" "quickshell/plugin" "quickshell/ui" "src" "src/ep10")
+owned_files=("${payload_files[@]}" ".ep10ctl-owned" ".ep10ctl.sha256")
+owned_dirs=("${payload_dirs[@]}")
+
+usage() {
+    printf 'Usage: %s [--dry-run]\n' "$(basename -- "$0")"
+}
+
+fail() {
+    printf 'uninstall: %s\n' "$1" >&2
+    exit 1
+}
+
+expected_entry() {
+    local entry="$1" item
+    for item in "${owned_files[@]}" "${owned_dirs[@]}"; do
+        [[ "$entry" == "$item" ]] && return 0
+    done
+    return 1
+}
+
+write_checksum() {
+    local root="$1" rel digest mode
+    for rel in "${payload_files[@]}"; do
+        digest=$(sha256sum -- "$root/$rel" | cut -d ' ' -f 1)
+        mode=644
+        [[ "$rel" == "ep10ctl" ]] && mode=755
+        printf '%s %s %s\n' "$mode" "$digest" "$rel"
+    done
+}
+
+validate_tree() {
+    local root="$1" entry rel dir mode entries bad
+    [[ -d "$root" && ! -L "$root" ]] || return 1
+    [[ "$(stat -c '%a' -- "$root")" == "755" ]] || return 1
+    entries=$(mktemp) || return 1
+    if ! find -P "$root" -mindepth 1 -printf '%P\0' >"$entries"; then
+        rm -f -- "$entries"
+        return 1
+    fi
+    bad=0
+    while IFS= read -r -d '' entry; do
+        if ! expected_entry "$entry"; then
+            bad=1
+            break
+        fi
+    done <"$entries"
+    rm -f -- "$entries"
+    ((bad == 0)) || return 1
+
+    for dir in "${owned_dirs[@]}"; do
+        [[ -d "$root/$dir" && ! -L "$root/$dir" ]] || return 1
+        [[ "$(stat -c '%a' -- "$root/$dir")" == "755" ]] || return 1
+    done
+    for rel in "${payload_files[@]}" ".ep10ctl-owned" ".ep10ctl.sha256"; do
+        [[ -f "$root/$rel" && ! -L "$root/$rel" ]] || return 1
+        mode=$(stat -c '%a' -- "$root/$rel")
+        if [[ "$rel" == "ep10ctl" ]]; then
+            [[ "$mode" == "755" ]] || return 1
+        else
+            [[ "$mode" == "644" ]] || return 1
+        fi
+    done
+    [[ "$(<"$root/.ep10ctl-owned")" == "dev.ricardo.ep10-control owned payload v1" ]] || return 1
+    write_checksum "$root" | cmp -s - "$root/.ep10ctl.sha256" || return 1
+}
+
+remove_owned_tree() {
+    local root="$1" rel dir i
+    validate_tree "$root" || return 1
+    for rel in "${payload_files[@]}" ".ep10ctl-owned" ".ep10ctl.sha256"; do
+        rm -- "$root/$rel"
+    done
+    for ((i = ${#owned_dirs[@]} - 1; i >= 0; i--)); do
+        dir="${owned_dirs[$i]}"
+        rmdir -- "$root/$dir"
+    done
+    rmdir -- "$root"
+}
+
+validate_fixed_parents() {
+    local path
+    for path in "$HOME/.config" "$HOME/.config/omarchy" "$plugins_dir"; do
+        [[ ! -L "$path" ]] || fail "fixed destination parent is a symlink: $path"
+    done
+}
+
+discover_record() {
+    local list_json
+    list_json=$(omarchy plugin list --json 2>/dev/null) || return 1
+    jq -c --arg id "$plugin_id" 'first(.[] | select(.id == $id)) // empty' <<<"$list_json"
+}
+
+if (($# > 1)) || { (($# == 1)) && [[ "$1" != "--dry-run" ]]; }; then
+    usage >&2
+    exit 2
+fi
+if (($# == 1)); then
+    dry_run=1
+fi
+if [[ -z ${HOME:-} || ${HOME:0:1} != / ]]; then
+    fail 'HOME must be a nonempty absolute path'
+fi
+if [[ ! -d "$repo_root" ]]; then
+    fail "invalid repository root: $repo_root"
+fi
+validate_fixed_parents
+
+# An absent plugin directory is the only absent-state exception: there is no
+# directory to lock and no path is created merely to uninstall nothing.
+if [[ ! -d "$plugins_dir" ]]; then
+    printf 'Owned plugin payload is absent; nothing to uninstall.\n'
+    exit 0
+fi
+for command_name in omarchy omarchy-shell jq flock mktemp sha256sum stat find cmp; do
+    command -v "$command_name" >/dev/null 2>&1 || fail "$command_name command is required"
+done
+
+if ((dry_run)); then
+    [[ ! -L "$destination" ]] || fail "refusing symlink destination: $destination"
+    [[ -e "$destination" ]] || { printf 'Owned plugin payload is absent; nothing to uninstall.\n'; exit 0; }
+    validate_tree "$destination" \
+        || fail "destination is not an exact, unmodified owned payload: $destination"
+    record=$(discover_record || true)
+    [[ -n "$record" ]] || fail "owned payload is not discoverable by native plugin list"
+    quarantine="$plugins_dir/.${plugin_id}.uninstall.$$"
+    [[ ! -e "$quarantine" && ! -L "$quarantine" ]] \
+        || fail "quarantine path already exists: $quarantine"
+    printf 'Dry run: no paths or configuration will be changed.\n'
+    if jq -e '.enabled == true' <<<"$record" >/dev/null; then
+        printf 'Dry run: would disable %s with native omarchy plugin disable.\n' "$plugin_id"
+    else
+        printf 'Dry run: %s is already disabled; no native disable would run.\n' "$plugin_id"
+    fi
+    printf 'Dry run: would atomically quarantine %s, rescan the shell, and remove only its validated owned files/directories.\n' "$destination"
+    exit 0
+fi
+
+# The directory itself is the lock object; no permanent lock file is created.
+exec {lock_fd}<"$plugins_dir"
+flock -x "$lock_fd"
+
+# All final existence, ownership, and enabled-state decisions happen under lock.
+if [[ ! -e "$destination" && ! -L "$destination" ]]; then
+    printf 'Owned plugin payload is absent; nothing to uninstall.\n'
+    exit 0
+fi
+[[ ! -L "$destination" ]] || fail "refusing symlink destination: $destination"
+validate_tree "$destination" \
+    || fail "destination is not an exact, unmodified owned payload: $destination"
+record=$(discover_record || true)
+[[ -n "$record" ]] || fail "owned payload is not discoverable by native plugin list"
+quarantine="$plugins_dir/.${plugin_id}.uninstall.$$"
+[[ ! -e "$quarantine" && ! -L "$quarantine" ]] \
+    || fail "quarantine path already exists: $quarantine"
+
+if jq -e '.enabled == true' <<<"$record" >/dev/null; then
+    omarchy plugin disable "$plugin_id" \
+        || fail "native disable failed; payload was left in place"
+    printf 'Disabled %s and removed its native bar placement.\n' "$plugin_id"
+fi
+
+mv -- "$destination" "$quarantine"
+printf 'Quarantined owned payload: %s\n' "$quarantine"
+if ! omarchy-shell shell rescanPlugins >/dev/null; then
+    fail "native plugin rescan failed; quarantine was preserved at $quarantine"
+fi
+printf 'Native plugin rescan requested.\n'
+if ! remove_owned_tree "$quarantine"; then
+    fail "quarantine was not removed because its contents changed: $quarantine"
+fi
+printf 'Removed only the validated owned payload.\n'
